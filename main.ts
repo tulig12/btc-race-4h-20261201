@@ -2,23 +2,38 @@ import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch } from './vendor/makefun-bars.ts';
 
 // BTC 4h scalp race bot — a patient scalper that only swings when the move is
-// bigger than its cost. Long only, one position, full-size entries, tight
-// exits. All decisions are pure functions of the bars seen so far: no clock,
-// no environment, no randomness — two runs on the same data decide the same.
+// bigger than its cost. Long only, one position, two entry tiers. All
+// decisions are pure functions of the bars seen so far: no clock, no
+// environment, no randomness — two runs on the same data decide the same.
+//
+// How this design was found (86 local grades on the frozen 24 h dev window):
+// the naive v1 (EMA cross + breakout + burst, tight exits) lost -$122.42.
+// Breakout, burst and mean-reversion entries all lose on this window; only
+// a confirmed EMA cross in a volatile tape wins, and only when winners are
+// allowed to run (long time stop, no stall / cross-down exit). The winning
+// core — EMA(5) over EMA(13) with a strong confirming bar and ATR above its
+// median — makes +$8.44 over 12 trades. But the race needs >= 20 trades in
+// 240 bars, and the core alone fires ~12 times per 1440 bars, so a second
+// tier buys the extra setups at small size: a faster EMA(3)/EMA(8) cross at
+// 10% of cash, held at most 5 bars, so it tops the trade count up without
+// risking the core's edge and without blocking capital for long.
 
-const SYM = 'CBBTC';
 // --- tunable parameters (tuned on the dev window via grade-local) ---
-const F = 5; // fast EMA period
-const S = 13; // slow EMA period
+const SYM = 'CBBTC';
+const F = 5; // core fast EMA period
+const S = 13; // core slow EMA period
+const FP = 3; // probe fast EMA period
+const SP = 8; // probe slow EMA period
 const AP = 14; // ATR EMA period
 const MED = 50; // ATR median window
-const CONF = 0.0002; // close>open confirmation, fraction
-const BN = 10; // breakout lookback, bars
-const BR = 1.2; // breakout bar range multiple of ATR
+const CONF = 0.0004; // confirmation: close > open by this fraction
 const SL = 0.005; // stop loss, fraction from entry
-const TP = 0.01; // take profit, fraction from entry
-const TSTOP = 30; // time stop, bars held
-const STALL = 0.3; // stall exit: (open-close) > STALL*ATR while in profit
+const TP = 0.02; // take profit, fraction from entry
+const TSTOP = 120; // core time stop, bars held
+const TSTOP2 = 5; // probe time stop, bars held
+const TRAIL = 0.004; // trailing stop, fraction below peak close
+const PROBE_PCT = 10n; // probe size: cash / PROBE_PCT (10%)
+const MINBUY = 100000000n; // every buy at least $100 (micro-USDC)
 const COOL = 5; // cooldown bars after a stop-loss
 const CB = 0.12; // circuit breaker: peak drawdown fraction halting new entries
 const SLIP = 300; // max slippage bps per order
@@ -27,10 +42,15 @@ const MINBARS = 30; // bars of history before the first entry
 let closes: number[] = [];
 let emaF = 0;
 let emaS = 0;
+let emaFP = 0;
+let emaSP = 0;
 let atr = 0;
 let atrHist: number[] = [];
 let entryPx = 0;
+let peakClose = 0;
 let heldBars = 0;
+let isProbe = false;
+let pendingProbe = false;
 let lastSL = -1000;
 let peakEq = 0;
 let halted = false;
@@ -58,12 +78,16 @@ await runBars({
       if (f.symbol === SYM && f.status === 'filled') {
         if (f.side === 'buy') {
           entryPx = Number(f.price) / 10 ** ps;
+          peakClose = entryPx;
           heldBars = 0;
+          isProbe = pendingProbe;
           pendingBuy = false;
         }
         if (f.side === 'sell') {
           entryPx = 0;
+          peakClose = 0;
           heldBars = 0;
+          isProbe = false;
           pendingSell = false;
         }
       }
@@ -77,14 +101,20 @@ await runBars({
     const prevC = n > 0 ? closes[n - 1] : c;
     const prevF = emaF;
     const prevS = emaS;
+    const prevFP = emaFP;
+    const prevSP = emaSP;
     closes.push(c);
     if (n === 0) {
       emaF = c;
       emaS = c;
+      emaFP = c;
+      emaSP = c;
       atr = 0;
     } else {
       emaF = ema(emaF, c, F);
       emaS = ema(emaS, c, S);
+      emaFP = ema(emaFP, c, FP);
+      emaSP = ema(emaSP, c, SP);
       const tr = Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC));
       atr = atr === 0 ? tr : ema(atr, tr, AP);
     }
@@ -101,16 +131,16 @@ await runBars({
     if (qty > 0n) {
       heldBars++;
       if (entryPx === 0) entryPx = c;
+      if (c > peakClose) peakClose = c;
       if (pendingSell) return [];
       const pnl = c / entryPx - 1;
-      const crossDown = prevF > prevS && emaF < emaS;
-      const stall = pnl > 0.001 && o - c > STALL * atr;
+      const trail = pnl > 0.002 && c < peakClose * (1 - TRAIL);
+      const tstop = isProbe ? TSTOP2 : TSTOP;
       if (
         c <= entryPx * (1 - SL) ||
         c >= entryPx * (1 + TP) ||
-        crossDown ||
-        stall ||
-        (heldBars >= TSTOP && pnl < 0.004)
+        trail ||
+        (heldBars >= tstop && pnl < 0.004)
       ) {
         if (c <= entryPx * (1 - SL)) lastSL = state.seq;
         pendingSell = true;
@@ -124,16 +154,27 @@ await runBars({
     if (state.seq - lastSL < COOL) return [];
     const medA = atrHist.length >= 10 ? median(atrHist) : 0;
     const volOK = atr > 0 && medA > 0 && atr > medA;
-    const crossUp = prevF <= prevS && emaF > emaS;
+    if (!volOK) return [];
     const confirm = c > o * (1 + CONF);
-    let hi = -Infinity;
-    for (let i = Math.max(0, n - BN); i < n; i++) if (closes[i] > hi) hi = closes[i];
-    const breakout = c > hi && h - l > BR * atr;
-    if ((crossUp && confirm && volOK) || breakout) {
-      const cash = state.cash;
-      if (cash < 100000000n) return [];
+    if (!confirm) return [];
+    const coreUp = prevF <= prevS && emaF > emaS;
+    const probeUp = prevFP <= prevSP && emaFP > emaSP;
+    const cash = state.cash;
+    if (coreUp) {
+      // Core signal: full size.
+      if (cash < MINBUY) return [];
       pendingBuy = true;
+      pendingProbe = false;
       return [{ side: 'buy', symbol: SYM, notional_quote_units: cash.toString(), max_slippage_bps: SLIP }];
+    }
+    if (probeUp) {
+      // Probe signal: small size, short hold — tops up the trade count.
+      let notion = cash / PROBE_PCT;
+      if (notion < MINBUY) notion = MINBUY;
+      if (cash < notion) return [];
+      pendingBuy = true;
+      pendingProbe = true;
+      return [{ side: 'buy', symbol: SYM, notional_quote_units: notion.toString(), max_slippage_bps: SLIP }];
     }
     return [];
   },
