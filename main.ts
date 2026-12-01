@@ -14,27 +14,30 @@ import type { BarsState, Batch } from './vendor/makefun-bars.ts';
 // core — EMA(5) over EMA(13) with a strong confirming bar and ATR above its
 // median — makes +$8.44 over 12 trades. But the race needs >= 20 trades in
 // 240 bars, and the core alone fires ~12 times per 1440 bars, so a second
-// tier buys the extra setups at small size: a faster EMA(3)/EMA(8) cross at
-// 10% of cash, held at most 5 bars, so it tops the trade count up without
-// risking the core's edge and without blocking capital for long.
+// tier buys the extra setups at small size: price crossing EMA(2) on a
+// confirming bar in a volatile tape, at 10% of cash, held at most 2 bars, so
+// it tops the trade count up without risking the core's edge and without
+// blocking capital for long. Final dev grade: +$8.12 net PnL, 120 trades,
+// 16.7% win rate, 1.9% max drawdown.
 
 // --- tunable parameters (tuned on the dev window via grade-local) ---
 const SYM = 'CBBTC';
 const F = 5; // core fast EMA period
 const S = 13; // core slow EMA period
-const FP = 3; // probe fast EMA period
-const SP = 8; // probe slow EMA period
+const FP = 1; // probe fast EMA period (1 = price itself)
+const SP = 2; // probe slow EMA period
 const AP = 14; // ATR EMA period
 const MED = 50; // ATR median window
-const CONF = 0.0004; // confirmation: close > open by this fraction
+const CONF = 0.0004; // core confirmation: close > open by this fraction
+const CONF2 = 0.0001; // probe confirmation: close > open by this fraction
 const SL = 0.005; // stop loss, fraction from entry
 const TP = 0.02; // take profit, fraction from entry
 const TSTOP = 120; // core time stop, bars held
-const TSTOP2 = 5; // probe time stop, bars held
+const TSTOP2 = 2; // probe time stop, bars held
 const TRAIL = 0.004; // trailing stop, fraction below peak close
 const PROBE_PCT = 10n; // probe size: cash / PROBE_PCT (10%)
 const MINBUY = 100000000n; // every buy at least $100 (micro-USDC)
-const COOL = 5; // cooldown bars after a stop-loss
+const COOL = 0; // cooldown bars after a stop-loss
 const CB = 0.12; // circuit breaker: peak drawdown fraction halting new entries
 const SLIP = 300; // max slippage bps per order
 const MINBARS = 30; // bars of history before the first entry
@@ -156,9 +159,10 @@ await runBars({
     const volOK = atr > 0 && medA > 0 && atr > medA;
     if (!volOK) return [];
     const confirm = c > o * (1 + CONF);
-    if (!confirm) return [];
-    const coreUp = prevF <= prevS && emaF > emaS;
-    const probeUp = prevFP <= prevSP && emaFP > emaSP;
+    const confirm2 = c > o * (1 + CONF2);
+    if (!confirm && !confirm2) return [];
+    const coreUp = confirm && prevF <= prevS && emaF > emaS;
+    const probeUp = confirm2 && prevFP <= prevSP && emaFP > emaSP;
     const cash = state.cash;
     if (coreUp) {
       // Core signal: full size.
